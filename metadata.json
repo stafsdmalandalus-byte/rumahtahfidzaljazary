@@ -1,0 +1,6 @@
+{
+  "name": "Rumah Tahfizh Al Jazary (RTAJ)",
+  "description": "Sistem Manajemen Infaq, Kas & Setoran Hafalan Al-Qur'an Rumah Tahfizh Al Jazary (RTAJ)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
