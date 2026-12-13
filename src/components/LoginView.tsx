@@ -1,22 +1,15 @@
 import { useState, type FormEvent } from 'react';
 import {
-  Check,
-  Copy,
-  Download,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
   Lock,
-  Settings2,
   User,
   UserCheck,
   X,
 } from 'lucide-react';
-import { GAS_EXTENSION_SCRIPT } from '../data/gasExtensionSnippet';
 import {
-  DEFAULT_GAS_URL,
-  getGasUrl,
   getSavedAccountHints,
   removeSavedAccountHint,
   type SavedAccountHint,
@@ -42,33 +35,6 @@ export function LoginView({ onLogin, isLoading, errorMessage }: LoginViewProps) 
   const [showPassword, setShowPassword] = useState(false);
   const [imgError, setImgError] = useState(false);
 
-  const [showEndpointConfig, setShowEndpointConfig] = useState(false);
-  const [endpointUrl, setEndpointUrl] = useState(() => getGasUrl());
-  const [endpointSaved, setEndpointSaved] = useState(false);
-  const [copiedCode, setCopiedCode] = useState(false);
-
-  const handleCopyGasCode = async () => {
-    try {
-      await navigator.clipboard.writeText(GAS_EXTENSION_SCRIPT);
-      setCopiedCode(true);
-      setTimeout(() => setCopiedCode(false), 2500);
-    } catch {
-      // Ignore clipboard failure
-    }
-  };
-
-  const handleDownloadGasCode = () => {
-    const blob = new Blob([GAS_EXTENSION_SCRIPT], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'Code.gs';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password.trim()) return;
@@ -87,35 +53,24 @@ export function LoginView({ onLogin, isLoading, errorMessage }: LoginViewProps) 
     setSavedAccounts(next);
   };
 
-  const handleSaveEndpoint = () => {
-    const trimmed = endpointUrl.trim() || DEFAULT_GAS_URL;
-    try {
-      localStorage.setItem('rtaj_gas_url', trimmed);
-      setEndpointUrl(trimmed);
-      setEndpointSaved(true);
-      setTimeout(() => setEndpointSaved(false), 2500);
-    } catch {
-      // Ignore storage error
-    }
-  };
-
   return (
     <div className="min-h-screen grid lg:grid-cols-12 bg-[#F7F9F8]">
       {/* Left Architectural Hero Panel */}
       <div className="relative hidden lg:flex lg:col-span-6 bg-[#053B2E] overflow-hidden items-stretch">
         {!imgError ? (
           <img
-            src="/src/assets/images/rtaj_login_architecture_1797141742133.jpg"
-            alt="Arsitektur Courtyard Rumah Tahfizh Al Jazary"
+            src="/assets/rtaj-gedung.jpg"
+            alt="Gedung Rumah Tahfizh Al Jazary, Jl. Pulo Asem Utara IX No. 1, Rawamangun, Jakarta Timur"
             referrerPolicy="no-referrer"
             onError={() => setImgError(true)}
-            className="absolute inset-0 w-full h-full object-cover"
+            className="absolute inset-0 w-full h-full object-cover object-[center_32%]"
           />
         ) : (
           <div className="absolute inset-0 bg-gradient-to-br from-[#064E3B] via-[#053B2E] to-[#022C22]" />
         )}
 
-        <div className="absolute inset-0 bg-gradient-to-t from-[#022C22]/95 via-[#053B2E]/55 to-[#053B2E]/25" />
+        <div className="absolute inset-0 bg-gradient-to-b from-[#022C22]/80 via-[#053B2E]/15 to-[#022C22]/95" />
+        <div className="absolute inset-x-0 bottom-0 h-3/5 bg-gradient-to-t from-[#022C22] via-[#022C22]/75 to-transparent" />
 
         <div className="relative z-10 flex flex-col justify-between p-12 text-white w-full">
           <div className="flex items-center gap-3.5">
@@ -126,21 +81,21 @@ export function LoginView({ onLogin, isLoading, errorMessage }: LoginViewProps) 
               <p className="font-display text-lg font-semibold tracking-tight text-white">
                 Rumah Tahfizh Al Jazary
               </p>
-              <p className="text-xs text-emerald-100/80">
-                Portal Infaq, Kas &amp; Mutabaah Hafalan Al-Qur&apos;an
+              <p className="text-xs text-emerald-100/90">
+                Jl. Pulo Asem Utara IX No. 1 · Rawamangun, Jakarta Timur
               </p>
             </div>
           </div>
 
-          <div className="max-w-lg space-y-5">
+          <div className="max-w-lg space-y-4">
             <h1 className="font-display text-3xl xl:text-4xl font-semibold leading-tight tracking-tight text-balance text-white">
               Amanah dalam pengelolaan infaq, terukur dalam menjaga hafalan Al-Qur&apos;an.
             </h1>
-            <p className="text-sm leading-relaxed text-emerald-50/85 max-w-md">
+            <p className="text-sm leading-relaxed text-emerald-50/90 max-w-md">
               Terhubung langsung dengan sistem pencatatan Rumah Tahfizh Al Jazary untuk Admin,
               Musyrif Halaqoh, dan Wali Santri secara real-time.
             </p>
-            <div className="pt-4 border-t border-white/15 flex items-center gap-4 text-xs text-emerald-100/80">
+            <div className="pt-4 border-t border-white/15 flex items-center gap-4 text-xs text-emerald-100/85">
               <span>Admin Keuangan</span>
               <span aria-hidden="true">·</span>
               <span>Musyrif Halaqoh</span>
@@ -152,18 +107,36 @@ export function LoginView({ onLogin, isLoading, errorMessage }: LoginViewProps) 
       </div>
 
       {/* Right Login Workspace */}
-      <div className="lg:col-span-6 flex flex-col justify-center px-6 py-10 sm:px-12 lg:px-16">
+      <div className="lg:col-span-6 flex flex-col justify-center px-6 py-8 sm:px-12 lg:px-16">
         <div className="w-full max-w-md mx-auto">
-          {/* Mobile Brand Header */}
-          <div className="flex items-center gap-3 mb-8 lg:hidden">
-            <div className="w-11 h-11 rounded-xl bg-white border border-slate-200 p-1 flex items-center justify-center shrink-0">
-              <RtajEmblem className="w-9 h-9" />
-            </div>
-            <div>
-              <h1 className="font-display text-lg font-semibold text-slate-900">
-                Rumah Tahfizh Al Jazary
-              </h1>
-              <p className="text-xs text-slate-500">Sistem Infaq &amp; Setoran Hafalan</p>
+          {/* Mobile Architectural Brand Card */}
+          <div className="lg:hidden mb-6 relative h-44 sm:h-48 rounded-2xl overflow-hidden border border-slate-200 bg-[#053B2E]">
+            {!imgError ? (
+              <img
+                src="/assets/rtaj-gedung.jpg"
+                alt="Gedung Rumah Tahfizh Al Jazary, Rawamangun"
+                referrerPolicy="no-referrer"
+                onError={() => setImgError(true)}
+                className="absolute inset-0 w-full h-full object-cover object-[center_34%]"
+              />
+            ) : (
+              <div className="absolute inset-0 bg-gradient-to-br from-[#064E3B] via-[#053B2E] to-[#022C22]" />
+            )}
+            <div className="absolute inset-0 bg-gradient-to-t from-[#022C22]/95 via-[#022C22]/45 to-transparent" />
+            <div className="relative z-10 h-full flex items-end p-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-white p-1 flex items-center justify-center shrink-0">
+                  <RtajEmblem className="w-8 h-8" />
+                </div>
+                <div>
+                  <h1 className="font-display text-base font-semibold text-white leading-tight">
+                    Rumah Tahfizh Al Jazary
+                  </h1>
+                  <p className="text-[11px] text-emerald-100/90">
+                    Rawamangun, Jakarta Timur · Portal Infaq &amp; Hafalan
+                  </p>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -359,87 +332,6 @@ export function LoginView({ onLogin, isLoading, errorMessage }: LoginViewProps) 
               )}
             </button>
           </form>
-
-          {/* Optional Backend URL Settings */}
-          <div className="mt-6">
-            <button
-              type="button"
-              onClick={() => setShowEndpointConfig((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 text-xs text-slate-500 hover:text-slate-700 transition-colors cursor-pointer"
-            >
-              <Settings2 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Konfigurasi Web App GAS</span>
-            </button>
-
-            {showEndpointConfig && (
-              <div className="mt-3 p-4 rounded-xl bg-white border border-slate-200 space-y-2.5">
-                <label
-                  htmlFor="gas-url-input"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  URL Deployment Google Apps Script
-                </label>
-                <input
-                  id="gas-url-input"
-                  type="url"
-                  value={endpointUrl}
-                  onChange={(e) => setEndpointUrl(e.target.value)}
-                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:border-emerald-700"
-                />
-                <div className="flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEndpointUrl(DEFAULT_GAS_URL);
-                      try {
-                        localStorage.removeItem('rtaj_gas_url');
-                      } catch {
-                        // ignore
-                      }
-                    }}
-                    className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
-                  >
-                    Reset Default
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleSaveEndpoint}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap"
-                  >
-                    {endpointSaved ? 'Tersimpan' : 'Simpan URL'}
-                  </button>
-                </div>
-
-                <div className="pt-3 mt-2 border-t border-slate-100 space-y-2">
-                  <p className="text-[11px] font-medium text-slate-700">
-                    Skrip Backend Google Apps Script (<code className="font-mono">Code.gs</code>)
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleCopyGasCode}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white cursor-pointer whitespace-nowrap"
-                    >
-                      {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedCode ? 'Code.gs Tersalin!' : 'Salin Code.gs Terbaru'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDownloadGasCode}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 cursor-pointer whitespace-nowrap"
-                    >
-                      <Download className="w-3.5 h-3.5 text-emerald-700" />
-                      <span>Unduh Code.gs</span>
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-slate-500 leading-relaxed">
-                    Tempel ke <strong>Extensions → Apps Script → Code.gs</strong>, lalu pilih{' '}
-                    <strong>Deploy → Manage deployments → Edit → New version → Deploy</strong>.
-                  </p>
-                </div>
-              </div>
-            )}
-          </div>
         </div>
       </div>
     </div>

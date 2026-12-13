@@ -3,7 +3,9 @@ import {
   Check,
   Code2,
   Copy,
+  Download,
   FileSignature,
+  Link2,
   Loader2,
   MessageCircle,
   Plus,
@@ -13,6 +15,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { GAS_EXTENSION_SCRIPT } from '../data/gasExtensionSnippet';
+import { DEFAULT_GAS_URL, getGasUrl } from '../services/gasApi';
 import type { LembagaSignatures, TemplateWA } from '../types/rtaj';
 import { fileToSignaturePngDataUrl } from '../utils/format';
 
@@ -104,8 +107,10 @@ export function AdminTemplateWaView({
     text: string;
   } | null>(null);
 
-  // Tab 3: GAS snippet copy state
+  // Tab 3: GAS endpoint & snippet state
   const [copiedGas, setCopiedGas] = useState(false);
+  const [endpointUrl, setEndpointUrl] = useState(() => getGasUrl());
+  const [endpointSaved, setEndpointSaved] = useState(false);
 
   useEffect(() => {
     if (templates.length > 0) {
@@ -225,6 +230,41 @@ export function AdminTemplateWaView({
     }
   };
 
+  const handleDownloadGas = () => {
+    const blob = new Blob([GAS_EXTENSION_SCRIPT], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'Code.gs';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleSaveEndpoint = () => {
+    const trimmed = endpointUrl.trim() || DEFAULT_GAS_URL;
+    try {
+      localStorage.setItem('rtaj_gas_url', trimmed);
+      setEndpointUrl(trimmed);
+      setEndpointSaved(true);
+      window.setTimeout(() => setEndpointSaved(false), 2500);
+    } catch {
+      // Ignore storage failure
+    }
+  };
+
+  const handleResetEndpoint = () => {
+    setEndpointUrl(DEFAULT_GAS_URL);
+    try {
+      localStorage.removeItem('rtaj_gas_url');
+      setEndpointSaved(true);
+      window.setTimeout(() => setEndpointSaved(false), 2500);
+    } catch {
+      // Ignore storage failure
+    }
+  };
+
   return (
     <div className="space-y-5 max-w-4xl">
       {/* Sub-Navigation Tabs */}
@@ -265,7 +305,7 @@ export function AdminTemplateWaView({
           }`}
         >
           <Code2 className="w-4 h-4" aria-hidden="true" />
-          <span>Skrip Backend GAS (Sheet Baru)</span>
+          <span>Konfigurasi Web App &amp; Code.gs</span>
         </button>
       </div>
 
@@ -630,9 +670,59 @@ export function AdminTemplateWaView({
         </div>
       )}
 
-      {/* TAB 3: SKRIP BACKEND GOOGLE APPS SCRIPT LENGKAP */}
+      {/* TAB 3: KONFIGURASI URL & SKRIP BACKEND GOOGLE APPS SCRIPT */}
       {activeTab === 'gas' && (
         <div className="space-y-5">
+          {/* URL Web App GAS */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0 text-emerald-700">
+                <Link2 className="w-4 h-4" aria-hidden="true" />
+              </div>
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-900">
+                  Konfigurasi URL Web App Google Apps Script
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Hubungkan portal ke deployment Web App GAS Spreadsheet lembaga Anda.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <label htmlFor="admin-gas-url-input" className="block text-xs font-medium text-slate-700">
+                URL Deployment Google Apps Script
+              </label>
+              <input
+                id="admin-gas-url-input"
+                type="url"
+                value={endpointUrl}
+                onChange={(e) => setEndpointUrl(e.target.value)}
+                className="w-full px-3.5 py-2.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl text-slate-800 focus:outline-none focus:bg-white focus:border-emerald-700"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={handleResetEndpoint}
+                className="inline-flex items-center gap-1.5 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Reset Default</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveEndpoint}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-xl bg-slate-900 text-white hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+              >
+                {endpointSaved ? <Check className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+                <span>{endpointSaved ? 'URL Tersimpan' : 'Simpan URL GAS'}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Code.gs Terpadu */}
           <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
@@ -643,14 +733,24 @@ export function AdminTemplateWaView({
                   Versi lengkap &amp; siap pakai: mencakup Login 3 Role, Infaq Multi-Bulan, Verifikasi + Drive, Kas, Setoran Hafalan &amp; I&apos;dad, Presensi, Jadwal Halaqoh, Rapor, serta TTD Digital.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={handleCopyGas}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {copiedGas ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                <span>{copiedGas ? 'Kode Lengkap Tersalin!' : 'Salin Semua Code.gs'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleDownloadGas}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-4 h-4 text-emerald-700" aria-hidden="true" />
+                  <span>Unduh Code.gs</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyGas}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+                >
+                  {copiedGas ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedGas ? 'Kode Lengkap Tersalin!' : 'Salin Semua Code.gs'}</span>
+                </button>
+              </div>
             </div>
 
             <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4 text-xs text-emerald-950 space-y-1.5">
