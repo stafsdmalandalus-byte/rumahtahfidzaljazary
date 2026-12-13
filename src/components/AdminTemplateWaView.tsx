@@ -763,7 +763,10 @@ export function AdminTemplateWaView({
                   Klik <strong>Simpan (Ctrl+S)</strong>, lalu klik <strong>Deploy → Manage deployments → Edit (ikon pensil) → New version → Deploy</strong>.
                 </li>
                 <li>
-                  Semua sheet (<code className="font-mono">Santri</code>, <code className="font-mono">Users</code>, <code className="font-mono">Konfirmasi_Infaq</code>, <code className="font-mono">Transaksi_Kas</code>, <code className="font-mono">Setoran_Hafalan</code>, <code className="font-mono">Template_WA</code>, <code className="font-mono">Presensi</code>, <code className="font-mono">Jadwal_Halaqoh</code>, <code className="font-mono">Raport_Meta</code>, <code className="font-mono">Signatures</code>) &amp; folder Google Drive otomatis dibuat/disesuaikan.
+                  <strong>Otomatisasi Sheet Users:</strong> Begitu <code className="font-mono">Code.gs</code> disimpan, input/edit santri dari aplikasi maupun langsung di tab <code className="font-mono">Santri</code> Google Sheets otomatis memunculkan &amp; memperbarui akun di sheet <code className="font-mono">Users</code> (lewat trigger <code className="font-mono">onEdit</code>). Opsional: jalankan fungsi <code className="font-mono">aktifkanAutoSyncTrigger</code> sekali di editor Apps Script jika ingin sinkronisasi saat sisip/hapus baris massal.
+                </li>
+                <li>
+                  Semua sheet (<code className="font-mono">Santri</code>, <code className="font-mono">Users</code>, <code className="font-mono">Konfirmasi_Infaq</code>, <code className="font-mono">Transaksi_Kas</code>, <code className="font-mono">Setoran_Hafalan</code>, <code className="font-mono">Template_WA</code>, <code className="font-mono">Presensi</code>, <code className="font-mono">Jadwal_Halaqoh</code>, <code className="font-mono">Raport_Meta</code>, <code className="font-mono">Signatures</code>) &amp; folder Google Drive otomatis dibuat/disesuaikan dengan cache batch cepat.
                 </li>
               </ol>
             </div>

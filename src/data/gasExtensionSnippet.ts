@@ -87,6 +87,7 @@ function doPost(e) {
   var lock = LockService.getScriptLock();
   var locked = false;
   try {
+    resetRequestMemo_();
     var rawBody = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     var body = JSON.parse(rawBody);
     var action = String(body.action || '').trim();
@@ -278,16 +279,33 @@ function parseNumberGas_(val, fallback) {
   return isNaN(num) ? fb : num;
 }
 
+var _REQ_SHEET_MEMO = {};
+var _REQ_DATA_MEMO = {};
+var _REQ_RAW_CACHE_MEMO = {};
+
+function resetRequestMemo_() {
+  _REQ_SHEET_MEMO = {};
+  _REQ_DATA_MEMO = {};
+  _REQ_RAW_CACHE_MEMO = {};
+}
+
 function resolveSheet_(ss, canonicalName) {
+  if (_REQ_SHEET_MEMO.hasOwnProperty(canonicalName)) {
+    return _REQ_SHEET_MEMO[canonicalName];
+  }
   var aliases = SHEET_ALIASES[canonicalName] || [canonicalName];
   for (var i = 0; i < aliases.length; i++) {
     var sh = ss.getSheetByName(aliases[i]);
-    if (sh) return sh;
+    if (sh) {
+      _REQ_SHEET_MEMO[canonicalName] = sh;
+      return sh;
+    }
   }
   var wantedNorm = aliases.map(normalizeKey_);
   var all = ss.getSheets();
   for (var j = 0; j < all.length; j++) {
     if (wantedNorm.indexOf(normalizeKey_(all[j].getName())) !== -1) {
+      _REQ_SHEET_MEMO[canonicalName] = all[j];
       return all[j];
     }
   }
@@ -298,13 +316,16 @@ function resolveSheet_(ss, canonicalName) {
       if (candidate.getLastRow() < 1 || candidate.getLastColumn() < 3) continue;
       var hdrs = candidate.getRange(1, 1, 1, Math.min(15, candidate.getLastColumn())).getValues()[0].map(normalizeKey_);
       if (canonicalName === 'Santri' && hdrs.indexOf('idsantri') !== -1 && hdrs.indexOf('namasantri') !== -1) {
+        _REQ_SHEET_MEMO[canonicalName] = candidate;
         return candidate;
       }
       if (canonicalName === 'Users' && hdrs.indexOf('username') !== -1 && hdrs.indexOf('password') !== -1 && hdrs.indexOf('role') !== -1) {
+        _REQ_SHEET_MEMO[canonicalName] = candidate;
         return candidate;
       }
     }
   }
+  _REQ_SHEET_MEMO[canonicalName] = null;
   return null;
 }
 
@@ -314,6 +335,12 @@ function ensureTargetSheet_(ss, canonicalName, headers) {
     sheet = ss.insertSheet(canonicalName);
     sheet.appendRow(headers);
     sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+    _REQ_SHEET_MEMO[canonicalName] = sheet;
+    return sheet;
+  }
+  var cache = CacheService.getScriptCache();
+  var hdrCacheKey = 'rtaj_hdr_v3_' + ss.getId() + '_' + canonicalName;
+  if (cache.get(hdrCacheKey)) {
     return sheet;
   }
   if (sheet.getLastRow() >= 1 && headers && headers.length > 0) {
@@ -331,12 +358,16 @@ function ensureTargetSheet_(ss, canonicalName, headers) {
       }
     });
   }
+  try {
+    cache.put(hdrCacheKey, '1', 3600);
+  } catch (e) {}
   return sheet;
 }
 
 function ensureUsersReady_(ss) {
+  var existing = getSheetObjectsCached_(ss, 'Users');
   var shUsers = resolveSheet_(ss, 'Users');
-  if (!shUsers || shUsers.getLastRow() < 2) {
+  if (!shUsers || existing.length === 0) {
     shUsers = ensureTargetSheet_(ss, 'Users', HEADERS_USERS);
     if (shUsers.getLastRow() < 2) {
       shUsers.appendRow([
@@ -347,7 +378,6 @@ function ensureUsersReady_(ss) {
     }
     return shUsers;
   }
-  var existing = sheetToObjects_(shUsers);
   var hasAdmin = existing.some(function (u) {
     return normalizeRoleGas_(pickField_(u, ['role', 'Role', 'hakAkses'], '')) === 'Admin';
   });
@@ -429,25 +459,81 @@ function sheetToObjects_(sheet) {
 }
 
 function cacheKeyForSheet_(ss, canonicalName) {
-  return 'rtaj_v3_' + ss.getId() + '_' + canonicalName;
+  return 'rtaj_v4_' + ss.getId() + '_' + canonicalName;
+}
+
+function preloadSheetCaches_(ss, canonicalNames) {
+  var cache = CacheService.getScriptCache();
+  var keys = [];
+  var keyToName = {};
+  (canonicalNames || []).forEach(function (name) {
+    if (_REQ_DATA_MEMO.hasOwnProperty(name)) return;
+    var k = cacheKeyForSheet_(ss, name);
+    keys.push(k);
+    keyToName[k] = name;
+  });
+  if (keys.length === 0) return;
+  try {
+    var batch = cache.getAll(keys);
+    Object.keys(batch || {}).forEach(function (k) {
+      var val = batch[k];
+      if (!val) return;
+      _REQ_RAW_CACHE_MEMO[k] = val;
+    });
+  } catch (e) {}
 }
 
 function getSheetObjectsCached_(ss, canonicalName) {
+  if (_REQ_DATA_MEMO.hasOwnProperty(canonicalName)) {
+    return _REQ_DATA_MEMO[canonicalName];
+  }
   var cache = CacheService.getScriptCache();
   var key = cacheKeyForSheet_(ss, canonicalName);
   try {
-    var cached = cache.get(key);
-    if (cached) {
-      return JSON.parse(cached);
+    var raw = _REQ_RAW_CACHE_MEMO.hasOwnProperty(key) ? _REQ_RAW_CACHE_MEMO[key] : cache.get(key);
+    if (raw) {
+      if (raw.indexOf('__CHUNKED__:') === 0) {
+        var totalChunks = parseInt(raw.split(':')[1], 10) || 0;
+        if (totalChunks > 0) {
+          var cKeys = [];
+          for (var c = 0; c < totalChunks; c++) cKeys.push(key + '_c' + c);
+          var cMap = cache.getAll(cKeys);
+          var joined = '';
+          var complete = true;
+          for (var i = 0; i < totalChunks; i++) {
+            if (!cMap[key + '_c' + i]) { complete = false; break; }
+            joined += cMap[key + '_c' + i];
+          }
+          if (complete) {
+            var parsedChunked = JSON.parse(joined);
+            _REQ_DATA_MEMO[canonicalName] = parsedChunked;
+            return parsedChunked;
+          }
+        }
+      } else {
+        var parsed = JSON.parse(raw);
+        _REQ_DATA_MEMO[canonicalName] = parsed;
+        return parsed;
+      }
     }
   } catch (e) {}
 
   var sh = resolveSheet_(ss, canonicalName);
   var rows = sheetToObjects_(sh);
+  _REQ_DATA_MEMO[canonicalName] = rows;
   try {
     var serialized = JSON.stringify(rows);
-    if (serialized.length < 95000) {
+    if (serialized.length < 90000) {
       cache.put(key, serialized, SHEET_CACHE_TTL);
+    } else if (serialized.length < 450000) {
+      var chunkSize = 85000;
+      var numChunks = Math.ceil(serialized.length / chunkSize);
+      var toPut = {};
+      toPut[key] = '__CHUNKED__:' + numChunks;
+      for (var p = 0; p < numChunks; p++) {
+        toPut[key + '_c' + p] = serialized.slice(p * chunkSize, (p + 1) * chunkSize);
+      }
+      cache.putAll(toPut, SHEET_CACHE_TTL);
     }
   } catch (e) {}
   return rows;
@@ -456,8 +542,13 @@ function getSheetObjectsCached_(ss, canonicalName) {
 function invalidateSheets_(ss, sheetNames) {
   try {
     var cache = CacheService.getScriptCache();
-    var keys = (sheetNames || []).map(function (name) {
-      return cacheKeyForSheet_(ss, name);
+    var keys = [];
+    (sheetNames || []).forEach(function (name) {
+      delete _REQ_DATA_MEMO[name];
+      var base = cacheKeyForSheet_(ss, name);
+      delete _REQ_RAW_CACHE_MEMO[base];
+      keys.push(base);
+      for (var i = 0; i < 6; i++) keys.push(base + '_c' + i);
     });
     if (keys.length > 0) cache.removeAll(keys);
   } catch (e) {}
@@ -657,6 +748,7 @@ function handleLogin_(ss, body) {
     return { status: 'error', message: 'Username / No. WhatsApp dan Password wajib diisi.' };
   }
 
+  preloadSheetCaches_(ss, ['Users', 'Santri', 'Signatures', 'Jadwal_Halaqoh']);
   ensureUsersReady_(ss);
   var users = getSheetObjectsCached_(ss, 'Users');
   var santriList = getSheetObjectsCached_(ss, 'Santri');
@@ -901,7 +993,11 @@ function buildPortalBundleResponse_(ss, userPayload, santriList) {
     };
   }
 
-  // 3. ADMIN: Memuat seluruh bundle ter-cache (hanya rentang berisi konten)
+  // 3. ADMIN: Preload seluruh cache dalam 1 batch IPC sebelum membaca
+  preloadSheetCaches_(ss, [
+    'Konfirmasi_Infaq', 'Transaksi_Kas', 'Setoran_Hafalan',
+    'Template_WA', 'Presensi', 'Raport_Meta'
+  ]);
   var konfirmasiList = getSheetObjectsCached_(ss, 'Konfirmasi_Infaq').slice().reverse();
   var transaksiList = getSheetObjectsCached_(ss, 'Transaksi_Kas').slice().reverse();
   var hafalanList = getSheetObjectsCached_(ss, 'Setoran_Hafalan').slice().reverse();
@@ -1255,6 +1351,119 @@ function handleUpdateHafalan_(ss, body) {
   return { status: 'success', message: 'Setoran hafalan diperbarui.' };
 }
 
+function mergeCommaTokens_(existingStr, addStr) {
+  var seen = {};
+  var out = [];
+  [existingStr, addStr].forEach(function (src) {
+    String(src || '').split(/[,;]+/).forEach(function (part) {
+      var clean = part.trim();
+      if (!clean || clean === '-') return;
+      var low = clean.toLowerCase();
+      if (!seen[low]) {
+        seen[low] = true;
+        out.push(clean);
+      }
+    });
+  });
+  return out.length > 0 ? out.join(', ') : '-';
+}
+
+// Sinkronisasi cepat 1 baris Santri -> Sheet Users (dipakai oleh CRUD Portal & Trigger onEdit Sheet)
+function syncSingleSantriRowToUsers_(ss, santriRow) {
+  if (!santriRow) return;
+  var shUsers = ensureUsersReady_(ss);
+  var lastRow = shUsers.getLastRow();
+  var lastCol = Math.max(1, shUsers.getLastColumn());
+  var headers = shUsers.getRange(1, 1, 1, lastCol).getValues()[0];
+  var normHeaders = headers.map(normalizeKey_);
+
+  var colId = normHeaders.indexOf('iduser');
+  var colUser = normHeaders.indexOf('username');
+  var colNoWa = normHeaders.indexOf('nowa');
+  var usersValues = lastRow >= 2 ? shUsers.getRange(2, 1, lastRow - 1, lastCol).getValues() : [];
+
+  var findUserRowIdx = function (targetId, targetUsernameLower, targetPhone) {
+    for (var i = 0; i < usersValues.length; i++) {
+      var r = usersValues[i];
+      var rId = colId >= 0 ? String(r[colId] || '').trim() : '';
+      var rU = colUser >= 0 ? String(r[colUser] || '').replace(/^'/, '').trim().toLowerCase() : '';
+      var rWa = colNoWa >= 0 ? normalizePhoneDigits_(r[colNoWa]) : '';
+      if (targetId && rId === targetId) return i + 2;
+      if (targetUsernameLower && rU === targetUsernameLower) return i + 2;
+      if (targetPhone && (rWa === targetPhone || normalizePhoneDigits_(rU) === targetPhone)) return i + 2;
+    }
+    return -1;
+  };
+
+  var nowIso = new Date().toISOString();
+  var halaqoh = String(pickField_(santriRow, ['halaqoh', 'Halaqoh', 'kelompok'], '-')).trim() || '-';
+
+  // 1. Upsert akun Wali_Santri berdasarkan No WA Wali
+  var rawWa = String(pickField_(santriRow, ['noWaWali', 'No_WA', 'No_WA_Wali', 'noWa', 'waWali', 'telepon'], '')).replace(/^'/, '').trim();
+  var phone = normalizePhoneDigits_(rawWa);
+  if (phone) {
+    var waliId = 'WALI-' + phone;
+    var namaWali = String(pickField_(santriRow, ['namaWali', 'Nama_Wali', 'wali'], '')).trim();
+    var tgl = normalizeDdmmyyyy_(pickField_(santriRow, ['tanggalLahir', 'Tanggal_Lahir', 'tglLahir', 'dob'], ''));
+    var waliRowIdx = findUserRowIdx(waliId, phone.toLowerCase(), phone);
+    if (waliRowIdx > 0) {
+      var existingWali = readRowObjectByIndex_(shUsers, waliRowIdx);
+      existingWali.idUser = existingWali.idUser || waliId;
+      existingWali.username = "'" + phone;
+      if (tgl) existingWali.password = "'" + tgl;
+      else if (existingWali.password) existingWali.password = "'" + String(existingWali.password).replace(/^'/, '');
+      if (namaWali && namaWali !== '-') existingWali.nama = namaWali;
+      existingWali.role = 'Wali_Santri';
+      existingWali.noWa = "'" + rawWa;
+      existingWali.halaqoh = mergeCommaTokens_(existingWali.halaqoh, halaqoh);
+      existingWali.updatedAt = nowIso;
+      writeRowByHeaders_(shUsers, waliRowIdx, HEADERS_USERS, existingWali);
+    } else {
+      writeRowByHeaders_(shUsers, -1, HEADERS_USERS, {
+        idUser: waliId,
+        username: "'" + phone,
+        password: "'" + (tgl || '01012015'),
+        nama: (namaWali && namaWali !== '-') ? namaWali : 'Wali Santri',
+        role: 'Wali_Santri',
+        noWa: "'" + rawWa,
+        halaqoh: halaqoh,
+        updatedAt: nowIso
+      });
+    }
+  }
+
+  // 2. Upsert akun Pengajar / Musyrif berdasarkan nama Musyrif
+  var musyrif = String(pickField_(santriRow, ['musyrif', 'Musyrif', 'pengajar', 'ustadz'], '')).trim();
+  if (musyrif && musyrif !== '-') {
+    var mKey = musyrif.toLowerCase().replace(/\\s+/g, '.').replace(/[^a-z0-9.]/g, '');
+    if (mKey) {
+      var musId = 'MUS-' + mKey;
+      var musRowIdx = findUserRowIdx(musId, mKey, '');
+      if (musRowIdx > 0) {
+        var existingMus = readRowObjectByIndex_(shUsers, musRowIdx);
+        existingMus.nama = musyrif;
+        existingMus.role = 'Pengajar';
+        existingMus.halaqoh = mergeCommaTokens_(existingMus.halaqoh, halaqoh);
+        existingMus.updatedAt = nowIso;
+        writeRowByHeaders_(shUsers, musRowIdx, HEADERS_USERS, existingMus);
+      } else {
+        writeRowByHeaders_(shUsers, -1, HEADERS_USERS, {
+          idUser: musId,
+          username: mKey,
+          password: 'rtaj123',
+          nama: musyrif,
+          role: 'Pengajar',
+          noWa: '',
+          halaqoh: halaqoh,
+          updatedAt: nowIso
+        });
+      }
+    }
+  }
+
+  invalidateSheets_(ss, ['Users']);
+}
+
 function handleCrudSantri_(ss, action, body) {
   var sh = resolveSheet_(ss, 'Santri');
   var mode = String(body.mode || body.operation || body.subAction || '').toLowerCase();
@@ -1265,7 +1474,12 @@ function handleCrudSantri_(ss, action, body) {
   }
 
   if (mode === 'delete') {
-    return handleDeleteById_(ss, 'Santri', body.idSantri, ['idSantri', 'ID_Santri', 'id'], 'Data santri');
+    var delRes = handleDeleteById_(ss, 'Santri', body.idSantri, ['idSantri', 'ID_Santri', 'id'], 'Data santri');
+    if (delRes.status === 'success') {
+      ensureTargetSheet_(ss, 'Users', HEADERS_USERS);
+      handleSyncRoles_(ss);
+    }
+    return delRes;
   }
 
   var idSantri = body.idSantri || ('STR-' + Date.now());
@@ -1290,14 +1504,90 @@ function handleCrudSantri_(ss, action, body) {
     var rowIdx = findRowIndexById_(sh, idSantri, ['idSantri', 'ID_Santri', 'id']);
     if (rowIdx < 0) return { status: 'error', message: 'ID Santri tidak ditemukan.' };
     var existingSantri = readRowObjectByIndex_(sh, rowIdx);
-    writeRowByHeaders_(sh, rowIdx, HEADERS_SANTRI, Object.assign({}, existingSantri, payload));
+    var mergedSantri = Object.assign({}, existingSantri, payload);
+    writeRowByHeaders_(sh, rowIdx, HEADERS_SANTRI, mergedSantri);
     invalidateSheets_(ss, ['Santri']);
-    return { status: 'success', message: 'Data santri berhasil diperbarui.' };
+    syncSingleSantriRowToUsers_(ss, mergedSantri);
+    return { status: 'success', idSantri: idSantri, message: 'Data santri & akun Users berhasil diperbarui.' };
   }
 
   writeRowByHeaders_(sh, -1, HEADERS_SANTRI, payload);
   invalidateSheets_(ss, ['Santri']);
-  return { status: 'success', idSantri: idSantri, message: 'Santri baru berhasil ditambahkan.' };
+  syncSingleSantriRowToUsers_(ss, payload);
+  return { status: 'success', idSantri: idSantri, message: 'Santri baru & akun Users otomatis ditambahkan.' };
+}
+
+// =========================================================================
+// TRIGGER OTOMATIS GOOGLE SHEETS: Edit / Paste di Sheet Santri -> Update Users
+// =========================================================================
+
+function isSantriSheet_(ss, sheet) {
+  if (!sheet) return false;
+  var name = sheet.getName();
+  var aliases = SHEET_ALIASES.Santri || ['Santri'];
+  var nameNorm = normalizeKey_(name);
+  for (var i = 0; i < aliases.length; i++) {
+    if (normalizeKey_(aliases[i]) === nameNorm) return true;
+  }
+  if (sheet.getLastRow() >= 1 && sheet.getLastColumn() >= 3) {
+    var hdrs = sheet.getRange(1, 1, 1, Math.min(15, sheet.getLastColumn())).getValues()[0].map(normalizeKey_);
+    if (hdrs.indexOf('idsantri') !== -1 && hdrs.indexOf('namasantri') !== -1) return true;
+  }
+  return false;
+}
+
+function onEdit(e) {
+  try {
+    if (!e || !e.range) return;
+    var sh = e.range.getSheet();
+    var ss = e.source || SpreadsheetApp.getActiveSpreadsheet();
+    if (!isSantriSheet_(ss, sh)) return;
+    invalidateSheets_(ss, ['Santri']);
+
+    var startRow = e.range.getRow();
+    var numRows = e.range.getNumRows();
+    if (startRow + numRows - 1 < 2) return;
+
+    if (numRows > 1) {
+      ensureTargetSheet_(ss, 'Users', HEADERS_USERS);
+      handleSyncRoles_(ss);
+      return;
+    }
+    var rowObj = readRowObjectByIndex_(sh, startRow);
+    var hasNama = String(pickField_(rowObj, ['namaSantri', 'Nama_Santri', 'nama'], '')).trim();
+    var hasWa = String(pickField_(rowObj, ['noWaWali', 'No_WA', 'noWa', 'waWali'], '')).trim();
+    var hasMusyrif = String(pickField_(rowObj, ['musyrif', 'Musyrif', 'pengajar'], '')).trim();
+    if (hasNama || hasWa || (hasMusyrif && hasMusyrif !== '-')) {
+      syncSingleSantriRowToUsers_(ss, rowObj);
+    }
+  } catch (err) {
+    // Abaikan error trigger agar tidak mengganggu input spreadsheet
+  }
+}
+
+function onSpreadsheetChange(e) {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    invalidateSheets_(ss, ['Santri']);
+    if (e && (e.changeType === 'INSERT_ROW' || e.changeType === 'REMOVE_ROW' || e.changeType === 'EDIT')) {
+      ensureTargetSheet_(ss, 'Users', HEADERS_USERS);
+      handleSyncRoles_(ss);
+    }
+  } catch (err) {}
+}
+
+function aktifkanAutoSyncTrigger() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(function (t) {
+    if (t.getHandlerFunction() === 'onSpreadsheetChange') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+  ScriptApp.newTrigger('onSpreadsheetChange')
+    .forSpreadsheet(ss)
+    .onChange()
+    .create();
 }
 
 function handleSyncRoles_(ss) {

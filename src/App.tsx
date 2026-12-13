@@ -52,16 +52,55 @@ import {
 } from './services/gasApi';
 import type {
   JadwalHalaqoh,
+  KonfirmasiInfaq,
   LembagaSignatures,
   PortalBundle,
   PresensiSantri,
   RaportMeta,
   Santri,
+  SetoranHafalan,
   TemplateWA,
+  TransaksiKas,
   UserRole,
 } from './types/rtaj';
 
 const POLL_INTERVAL_MS = 120_000;
+
+function recomputeBundleDerived(bundle: PortalBundle): PortalBundle {
+  const isAdmin = bundle.user.role === 'Admin';
+  const totalPemasukan = isAdmin
+    ? bundle.transaksiList
+        .filter((t) => t.jenis === 'Pemasukan')
+        .reduce((acc, t) => acc + t.nominal, 0)
+    : bundle.summary.totalPemasukan;
+  const totalPengeluaran = isAdmin
+    ? bundle.transaksiList
+        .filter((t) => t.jenis === 'Pengeluaran')
+        .reduce((acc, t) => acc + t.nominal, 0)
+    : bundle.summary.totalPengeluaran;
+  const pendingCount = bundle.konfirmasiList.filter((k) => k.status === 'Pending').length;
+  const halaqohSet = new Set<string>();
+  bundle.santriList.forEach((s) => {
+    if (s.halaqoh && s.halaqoh !== '-') halaqohSet.add(s.halaqoh);
+  });
+  if (bundle.user.halaqoh && bundle.user.halaqoh !== '-') {
+    halaqohSet.add(bundle.user.halaqoh);
+  }
+  return {
+    ...bundle,
+    summary: {
+      ...bundle.summary,
+      totalPemasukan,
+      totalPengeluaran,
+      saldoAkhir: totalPemasukan - totalPengeluaran,
+      pemasukanBulanIni: totalPemasukan,
+      pengeluaranBulanIni: totalPengeluaran,
+      pendingCount,
+    },
+    halaqohList: Array.from(halaqohSet).sort(),
+    lastSyncedAt: new Date().toISOString(),
+  };
+}
 
 function getDefaultMenuForRole(role: UserRole): string {
   if (role === 'Admin') return 'admin-dashboard';
@@ -100,6 +139,11 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const didInitialBgSyncRef = useRef(false);
+  const portalDataRef = useRef<PortalBundle | null>(portalData);
+  portalDataRef.current = portalData;
+  const pendingWritesRef = useRef(0);
+  const writeGenRef = useRef(0);
+  const bgRefreshTimerRef = useRef<number | null>(null);
 
   const handleLogin = async (username: string, password: string, remember = true) => {
     setLoginLoading(true);
@@ -132,16 +176,23 @@ export default function App() {
   };
 
   const handleRefresh = useCallback(async () => {
-    if (!credentials || !portalData) return;
+    const current = portalDataRef.current;
+    if (!credentials || !current) return;
+    const genAtStart = writeGenRef.current;
     setIsSyncing(true);
     setSyncNotice(null);
     try {
       const refreshed = await syncPortalData({
         username: credentials.username,
         password: credentials.password,
-        role: portalData.user.role,
-        currentUser: portalData.user,
+        role: current.user.role,
+        currentUser: current.user,
       });
+      // Abaikan respon lama jika ada mutasi baru yang masih berjalan / lebih baru
+      if (pendingWritesRef.current > 0 || writeGenRef.current !== genAtStart) {
+        return;
+      }
+      portalDataRef.current = refreshed;
       setPortalData(refreshed);
       updatePersistedBundleCache(refreshed);
       if (refreshed.user.role === 'Wali_Santri') {
@@ -168,7 +219,60 @@ export default function App() {
     } finally {
       setIsSyncing(false);
     }
-  }, [credentials, portalData]);
+  }, [credentials]);
+
+  const scheduleBackgroundRefresh = useCallback(() => {
+    if (bgRefreshTimerRef.current !== null) {
+      window.clearTimeout(bgRefreshTimerRef.current);
+    }
+    bgRefreshTimerRef.current = window.setTimeout(() => {
+      bgRefreshTimerRef.current = null;
+      if (pendingWritesRef.current === 0) {
+        void handleRefresh();
+      }
+    }, 1000);
+  }, [handleRefresh]);
+
+  const commitMutation = useCallback((updater: (prev: PortalBundle) => PortalBundle) => {
+    writeGenRef.current += 1;
+    setPortalData((prev) => {
+      if (!prev) return prev;
+      const next = recomputeBundleDerived(updater(prev));
+      portalDataRef.current = next;
+      updatePersistedBundleCache(next);
+      return next;
+    });
+  }, []);
+
+  const runOptimisticWrite = useCallback(
+    (
+      updater: (prev: PortalBundle) => PortalBundle,
+      remoteFn: () => Promise<void>,
+      errorFallback: string,
+    ) => {
+      const snapshot = portalDataRef.current;
+      commitMutation(updater);
+      setSyncNotice(null);
+      pendingWritesRef.current += 1;
+      void remoteFn()
+        .then(() => {
+          pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+          if (pendingWritesRef.current === 0) {
+            scheduleBackgroundRefresh();
+          }
+        })
+        .catch((err) => {
+          pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+          if (snapshot) {
+            portalDataRef.current = snapshot;
+            setPortalData(snapshot);
+            updatePersistedBundleCache(snapshot);
+          }
+          setSyncNotice(err instanceof Error ? err.message : errorFallback);
+        });
+    },
+    [commitMutation, scheduleBackgroundRefresh],
+  );
 
   // Silent background refresh once on mount if booted from instant local cache
   useEffect(() => {
@@ -360,298 +464,549 @@ export default function App() {
     );
   }
 
-  // Action handlers wired directly to GAS + local state refresh
+  // Action handlers: Instant optimistic UI + 1-shot GAS sync tanpa blocking reload
   const handleVerifyKonfirmasi = async (
     idKonfirmasi: string,
     decision: 'Approved' | 'Rejected',
     catatanAdmin: string,
   ) => {
-    const res = await verifyKonfirmasiInfaq({
-      idKonfirmasi,
-      decision,
-      catatanAdmin,
-      adminName: portalData.user.nama,
-    });
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal memverifikasi pembayaran.');
-    }
-    setPortalData((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        konfirmasiList: prev.konfirmasiList.map((k) =>
+    pendingWritesRef.current += 1;
+    try {
+      const res = await verifyKonfirmasiInfaq({
+        idKonfirmasi,
+        decision,
+        catatanAdmin,
+        adminName: portalData.user.nama,
+      });
+      if (res.status !== 'success') {
+        throw new Error(res.message || 'Gagal memverifikasi pembayaran.');
+      }
+      commitMutation((prev) => {
+        const targetItem = prev.konfirmasiList.find((k) => k.idKonfirmasi === idKonfirmasi);
+        const wasApproved = targetItem?.status === 'Approved';
+        const nextKonf = prev.konfirmasiList.map((k) =>
           k.idKonfirmasi === idKonfirmasi
-            ? {
-                ...k,
-                status: decision,
-                catatanAdmin,
-                waLink: res.waLink || k.waLink,
-              }
+            ? { ...k, status: decision, catatanAdmin, waLink: res.waLink || k.waLink }
             : k,
-        ),
-      };
-    });
-    handleRefresh();
-    return { waLink: res.waLink, message: res.message };
+        );
+        let nextTrx = prev.transaksiList;
+        if (decision === 'Approved' && !wasApproved && targetItem) {
+          const newTrx: TransaksiKas = {
+            idTransaksi: `TRX-${Date.now()}`,
+            tanggal: new Date().toISOString().slice(0, 10),
+            jenis: 'Pemasukan',
+            kategori: 'Infaq Bulanan Santri',
+            idSantri: targetItem.idSantri,
+            namaSantri: targetItem.namaSantri,
+            bulanInfaq: targetItem.bulanInfaq,
+            nominal: targetItem.nominal,
+            keterangan: `Verifikasi konfirmasi ${targetItem.idKonfirmasi}${targetItem.bulanInfaq ? ` (${targetItem.bulanInfaq})` : ''}`,
+            metode: targetItem.metodeTransfer,
+            noWa: targetItem.noWa,
+            waLink: res.waLink || '',
+            waSent: false,
+            petugas: prev.user.nama,
+          };
+          nextTrx = [newTrx, ...prev.transaksiList];
+        }
+        return { ...prev, konfirmasiList: nextKonf, transaksiList: nextTrx };
+      });
+      scheduleBackgroundRefresh();
+      return { waLink: res.waLink, message: res.message };
+    } finally {
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+    }
   };
 
   const handleMarkWaSentKonfirmasi = async (idKonfirmasi: string) => {
-    await markWaSent({ idKonfirmasi, jenis: 'kwitansi' });
-    setPortalData((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        konfirmasiList: prev.konfirmasiList.map((k) =>
-          k.idKonfirmasi === idKonfirmasi ? { ...k, waSent: true } : k,
-        ),
-      };
-    });
+    commitMutation((prev) => ({
+      ...prev,
+      konfirmasiList: prev.konfirmasiList.map((k) =>
+        k.idKonfirmasi === idKonfirmasi ? { ...k, waSent: true } : k,
+      ),
+    }));
+    void markWaSent({ idKonfirmasi, jenis: 'kwitansi' }).catch(() => {});
   };
 
   const handleMarkWaSentTransaksi = async (idTransaksi: string) => {
-    await markWaSent({ idTransaksi, jenis: 'kwitansi' });
-    setPortalData((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        transaksiList: prev.transaksiList.map((t) =>
-          t.idTransaksi === idTransaksi ? { ...t, waSent: true } : t,
-        ),
-      };
-    });
+    commitMutation((prev) => ({
+      ...prev,
+      transaksiList: prev.transaksiList.map((t) =>
+        t.idTransaksi === idTransaksi ? { ...t, waSent: true } : t,
+      ),
+    }));
+    void markWaSent({ idTransaksi, jenis: 'kwitansi' }).catch(() => {});
   };
 
   const handleMarkWaSentHafalan = async (idSetoran: string) => {
-    await markWaSent({ idSetoran, jenis: 'hafalan' });
-    setPortalData((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        hafalanList: prev.hafalanList.map((h) =>
-          h.idSetoran === idSetoran ? { ...h, waSent: true } : h,
-        ),
-      };
-    });
+    commitMutation((prev) => ({
+      ...prev,
+      hafalanList: prev.hafalanList.map((h) =>
+        h.idSetoran === idSetoran ? { ...h, waSent: true } : h,
+      ),
+    }));
+    void markWaSent({ idSetoran, jenis: 'hafalan' }).catch(() => {});
   };
 
   const handleSubmitTransaksi = async (
     payload: Parameters<typeof submitTransaksiKas>[0],
   ) => {
-    const res = await submitTransaksiKas({ ...payload, petugas: portalData.user.nama });
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal menyimpan transaksi kas.');
+    pendingWritesRef.current += 1;
+    try {
+      const res = await submitTransaksiKas({ ...payload, petugas: portalData.user.nama });
+      if (res.status !== 'success') {
+        throw new Error(res.message || 'Gagal menyimpan transaksi kas.');
+      }
+      const newTrx: TransaksiKas = {
+        idTransaksi: res.idTransaksi || `TRX-${Date.now()}`,
+        tanggal: payload.tanggal,
+        jenis: payload.jenis,
+        kategori: payload.kategori,
+        idSantri: payload.idSantri || '',
+        namaSantri: payload.namaSantri || '',
+        bulanInfaq: payload.bulanInfaq || '',
+        nominal: payload.nominal,
+        keterangan: payload.keterangan,
+        metode: payload.metode,
+        waLink: res.waLink || '',
+        waSent: false,
+        petugas: portalData.user.nama,
+      };
+      commitMutation((prev) => ({
+        ...prev,
+        transaksiList: [newTrx, ...prev.transaksiList],
+      }));
+      scheduleBackgroundRefresh();
+      return {
+        waLink: res.waLink,
+        idTransaksi: newTrx.idTransaksi,
+        message: res.message,
+      };
+    } finally {
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
     }
-    handleRefresh();
-    return {
-      waLink: res.waLink,
-      idTransaksi: res.idTransaksi,
-      message: res.message,
-    };
   };
 
   const handleSubmitHafalan = async (
     payload: Parameters<typeof submitSetoranHafalan>[0],
   ) => {
-    const res = await submitSetoranHafalan(payload);
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal menyimpan setoran hafalan.');
+    pendingWritesRef.current += 1;
+    try {
+      const res = await submitSetoranHafalan(payload);
+      if (res.status !== 'success') {
+        throw new Error(res.message || 'Gagal menyimpan setoran hafalan.');
+      }
+      const newHafalan: SetoranHafalan = {
+        idSetoran: res.idSetoran || `HFL-${Date.now()}`,
+        tanggal: payload.tanggal,
+        idSantri: payload.idSantri,
+        namaSantri: payload.namaSantri,
+        halaqoh: payload.halaqoh,
+        musyrif: payload.musyrif,
+        jenisSetoran: payload.jenisSetoran,
+        juz: payload.juz,
+        namaSurat: payload.namaSurat,
+        suratAkhir: payload.suratAkhir || payload.namaSurat,
+        ayatDari: payload.ayatDari,
+        ayatSampai: payload.ayatSampai,
+        halaman: payload.halaman,
+        program: payload.program,
+        jilid: payload.jilid,
+        halamanAwal: payload.halamanAwal,
+        halamanAkhir: payload.halamanAkhir,
+        nilai: payload.nilai,
+        keterangan: payload.keterangan,
+        predikat: payload.predikat,
+        catatanMusyrif: payload.catatanMusyrif,
+        waLink: res.waLink || '',
+        waSent: false,
+      };
+      commitMutation((prev) => ({
+        ...prev,
+        hafalanList: [newHafalan, ...prev.hafalanList],
+      }));
+      scheduleBackgroundRefresh();
+      return {
+        waLink: res.waLink,
+        idSetoran: newHafalan.idSetoran,
+        message: res.message,
+      };
+    } finally {
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
     }
-    handleRefresh();
-    return {
-      waLink: res.waLink,
-      idSetoran: res.idSetoran,
-      message: res.message,
-    };
   };
 
   const handleSaveSantri = async (mode: 'create' | 'update', santri: Santri) => {
-    const res = await saveSantri({ mode, santri });
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal menyimpan data santri.');
-    }
-    await handleRefresh();
+    const finalSantri: Santri = {
+      ...santri,
+      idSantri: santri.idSantri || `STR-${Date.now()}`,
+    };
+    runOptimisticWrite(
+      (prev) => ({
+        ...prev,
+        santriList:
+          mode === 'update'
+            ? prev.santriList.map((s) => (s.idSantri === finalSantri.idSantri ? finalSantri : s))
+            : [finalSantri, ...prev.santriList],
+      }),
+      async () => {
+        const res = await saveSantri({ mode, santri: finalSantri });
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal menyimpan data santri.');
+        }
+      },
+      'Gagal menyimpan data santri.',
+    );
   };
 
   const handleDeleteSantri = async (idSantri: string) => {
-    const res = await deleteSantri(idSantri);
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal menghapus data santri.');
-    }
-    await handleRefresh();
+    runOptimisticWrite(
+      (prev) => ({
+        ...prev,
+        santriList: prev.santriList.filter((s) => s.idSantri !== idSantri),
+      }),
+      async () => {
+        const res = await deleteSantri(idSantri);
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal menghapus data santri.');
+        }
+      },
+      'Gagal menghapus data santri.',
+    );
   };
 
   const handleSyncRoles = async () => {
     const result = await syncRoles();
-    await handleRefresh();
+    scheduleBackgroundRefresh();
     return result;
   };
 
   const handleSaveTemplates = async (templates: TemplateWA[]) => {
-    const res = await saveTemplateWA({ templates });
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal menyimpan template WA.');
-    }
-    await handleRefresh();
+    runOptimisticWrite(
+      (prev) => ({ ...prev, templates }),
+      async () => {
+        const res = await saveTemplateWA({ templates });
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal menyimpan template WA.');
+        }
+      },
+      'Gagal menyimpan template WA.',
+    );
   };
 
   const handleSubmitKonfirmasiWali = async (
     payload: Parameters<typeof submitKonfirmasiInfaq>[0],
   ) => {
-    const res = await submitKonfirmasiInfaq(payload);
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal mengirim konfirmasi pembayaran.');
+    pendingWritesRef.current += 1;
+    try {
+      const res = await submitKonfirmasiInfaq(payload);
+      if (res.status !== 'success') {
+        throw new Error(res.message || 'Gagal mengirim konfirmasi pembayaran.');
+      }
+      const newKonf: KonfirmasiInfaq = {
+        idKonfirmasi: (res as { idKonfirmasi?: string }).idKonfirmasi || `KNF-${Date.now()}`,
+        tanggalSubmit: new Date().toISOString(),
+        idSantri: payload.idSantri,
+        namaSantri: payload.namaSantri,
+        halaqoh: activeChild?.halaqoh || '-',
+        namaWali: activeChild?.namaWali || portalData.user.nama,
+        noWa: payload.noWa,
+        bulanInfaq: payload.bulanInfaq,
+        metodeTransfer: payload.metodeTransfer,
+        nominal: payload.nominal,
+        catatanWali: payload.catatanWali,
+        buktiUrl: '',
+        previewImageUrl: '',
+        status: 'Pending',
+        catatanAdmin: '',
+        waSent: false,
+        waLink: '',
+      };
+      commitMutation((prev) => ({
+        ...prev,
+        konfirmasiList: [newKonf, ...prev.konfirmasiList],
+      }));
+      scheduleBackgroundRefresh();
+      return { message: res.message };
+    } finally {
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
     }
-    handleRefresh();
-    return { message: res.message };
   };
 
   const handleUpdateKonfirmasi = async (
     payload: Parameters<typeof updateKonfirmasiInfaq>[0],
   ) => {
-    const res = await updateKonfirmasiInfaq(payload);
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal memperbarui data konfirmasi.');
+    if (payload.imageBase64) {
+      pendingWritesRef.current += 1;
+      try {
+        const res = await updateKonfirmasiInfaq(payload);
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal memperbarui data konfirmasi.');
+        }
+        commitMutation((prev) => ({
+          ...prev,
+          konfirmasiList: prev.konfirmasiList.map((k) =>
+            k.idKonfirmasi === payload.idKonfirmasi
+              ? {
+                  ...k,
+                  bulanInfaq: payload.bulanInfaq,
+                  metodeTransfer: payload.metodeTransfer,
+                  nominal: payload.nominal,
+                  status: payload.status,
+                  catatanWali: payload.catatanWali ?? k.catatanWali,
+                  catatanAdmin: payload.catatanAdmin ?? k.catatanAdmin,
+                }
+              : k,
+          ),
+        }));
+        scheduleBackgroundRefresh();
+        return;
+      } finally {
+        pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+      }
     }
-    await handleRefresh();
+    runOptimisticWrite(
+      (prev) => ({
+        ...prev,
+        konfirmasiList: prev.konfirmasiList.map((k) =>
+          k.idKonfirmasi === payload.idKonfirmasi
+            ? {
+                ...k,
+                bulanInfaq: payload.bulanInfaq,
+                metodeTransfer: payload.metodeTransfer,
+                nominal: payload.nominal,
+                status: payload.status,
+                catatanWali: payload.catatanWali ?? k.catatanWali,
+                catatanAdmin: payload.catatanAdmin ?? k.catatanAdmin,
+              }
+            : k,
+        ),
+      }),
+      async () => {
+        const res = await updateKonfirmasiInfaq(payload);
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal memperbarui data konfirmasi.');
+        }
+      },
+      'Gagal memperbarui data konfirmasi.',
+    );
   };
 
   const handleDeleteKonfirmasi = async (idKonfirmasi: string) => {
-    const res = await deleteKonfirmasiInfaq(idKonfirmasi);
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal menghapus data konfirmasi.');
-    }
-    await handleRefresh();
+    runOptimisticWrite(
+      (prev) => ({
+        ...prev,
+        konfirmasiList: prev.konfirmasiList.filter((k) => k.idKonfirmasi !== idKonfirmasi),
+      }),
+      async () => {
+        const res = await deleteKonfirmasiInfaq(idKonfirmasi);
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal menghapus data konfirmasi.');
+        }
+      },
+      'Gagal menghapus data konfirmasi.',
+    );
   };
 
   const handleUpdateTransaksi = async (
     payload: Parameters<typeof updateTransaksiKas>[0],
   ) => {
-    const res = await updateTransaksiKas({ ...payload, petugas: portalData.user.nama });
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal memperbarui transaksi kas.');
-    }
-    await handleRefresh();
+    runOptimisticWrite(
+      (prev) => ({
+        ...prev,
+        transaksiList: prev.transaksiList.map((t) =>
+          t.idTransaksi === payload.idTransaksi
+            ? {
+                ...t,
+                ...payload,
+                petugas: prev.user.nama,
+              }
+            : t,
+        ),
+      }),
+      async () => {
+        const res = await updateTransaksiKas({ ...payload, petugas: portalData.user.nama });
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal memperbarui transaksi kas.');
+        }
+      },
+      'Gagal memperbarui transaksi kas.',
+    );
   };
 
   const handleDeleteTransaksi = async (idTransaksi: string) => {
-    const res = await deleteTransaksiKas(idTransaksi);
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal menghapus transaksi kas.');
-    }
-    await handleRefresh();
+    runOptimisticWrite(
+      (prev) => ({
+        ...prev,
+        transaksiList: prev.transaksiList.filter((t) => t.idTransaksi !== idTransaksi),
+      }),
+      async () => {
+        const res = await deleteTransaksiKas(idTransaksi);
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal menghapus transaksi kas.');
+        }
+      },
+      'Gagal menghapus transaksi kas.',
+    );
   };
 
   const handleUpdateHafalan = async (
     payload: Parameters<typeof updateSetoranHafalan>[0],
   ) => {
-    const res = await updateSetoranHafalan(payload);
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal memperbarui setoran hafalan.');
-    }
-    await handleRefresh();
+    runOptimisticWrite(
+      (prev) => ({
+        ...prev,
+        hafalanList: prev.hafalanList.map((h) =>
+          h.idSetoran === payload.idSetoran ? { ...h, ...payload } : h,
+        ),
+      }),
+      async () => {
+        const res = await updateSetoranHafalan(payload);
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal memperbarui setoran hafalan.');
+        }
+      },
+      'Gagal memperbarui setoran hafalan.',
+    );
   };
 
   const handleDeleteHafalan = async (idSetoran: string) => {
-    const res = await deleteSetoranHafalan(idSetoran);
-    if (res.status !== 'success') {
-      throw new Error(res.message || 'Gagal menghapus setoran hafalan.');
-    }
-    await handleRefresh();
+    runOptimisticWrite(
+      (prev) => ({
+        ...prev,
+        hafalanList: prev.hafalanList.filter((h) => h.idSetoran !== idSetoran),
+      }),
+      async () => {
+        const res = await deleteSetoranHafalan(idSetoran);
+        if (res.status !== 'success') {
+          throw new Error(res.message || 'Gagal menghapus setoran hafalan.');
+        }
+      },
+      'Gagal menghapus setoran hafalan.',
+    );
   };
 
   const handleSubmitPresensiBatch = async (
     records: Array<Omit<PresensiSantri, 'idPresensi'>>,
   ) => {
-    const { syncedToServer, savedRecords } = await submitPresensiBatch(records);
-    setPortalData((prev) => {
-      if (!prev) return prev;
-      const filtered = prev.presensiList.filter(
-        (p) => !savedRecords.some((s) => s.tanggal === p.tanggal && s.idSantri === p.idSantri),
-      );
-      return {
-        ...prev,
-        presensiList: [...savedRecords, ...filtered],
-      };
-    });
-    if (syncedToServer) {
-      await handleRefresh();
-    }
+    const optimisticRecords: PresensiSantri[] = records.map((r, i) => ({
+      ...r,
+      idPresensi: `PRS-${Date.now()}-${i + 1}`,
+    }));
+    runOptimisticWrite(
+      (prev) => {
+        const filtered = prev.presensiList.filter(
+          (p) => !optimisticRecords.some((s) => s.tanggal === p.tanggal && s.idSantri === p.idSantri),
+        );
+        return { ...prev, presensiList: [...optimisticRecords, ...filtered] };
+      },
+      async () => {
+        await submitPresensiBatch(records);
+      },
+      'Gagal menyimpan presensi santri.',
+    );
   };
 
   const handleUpdatePresensi = async (record: PresensiSantri) => {
-    const { syncedToServer } = await updatePresensiRecord(record);
-    setPortalData((prev) => {
-      if (!prev) return prev;
-      return {
+    runOptimisticWrite(
+      (prev) => ({
         ...prev,
         presensiList: prev.presensiList.map((p) =>
           p.idPresensi === record.idPresensi ? record : p,
         ),
-      };
-    });
-    if (syncedToServer) {
-      await handleRefresh();
-    }
+      }),
+      async () => {
+        await updatePresensiRecord(record);
+      },
+      'Gagal memperbarui presensi.',
+    );
   };
 
   const handleDeletePresensi = async (idPresensi: string) => {
-    const { syncedToServer } = await deletePresensiRecord(idPresensi);
-    setPortalData((prev) => {
-      if (!prev) return prev;
-      return {
+    runOptimisticWrite(
+      (prev) => ({
         ...prev,
         presensiList: prev.presensiList.filter((p) => p.idPresensi !== idPresensi),
-      };
-    });
-    if (syncedToServer) {
-      await handleRefresh();
-    }
+      }),
+      async () => {
+        await deletePresensiRecord(idPresensi);
+      },
+      'Gagal menghapus presensi.',
+    );
   };
 
   const handleSaveJadwal = async (jadwal: JadwalHalaqoh) => {
-    const { syncedToServer, nextList } = await saveJadwalHalaqoh(
-      jadwal,
-      portalData.jadwalList,
+    const currentJadwal = portalData.jadwalList;
+    const item: JadwalHalaqoh = {
+      ...jadwal,
+      idJadwal: jadwal.idJadwal || `JDW-${Date.now()}`,
+      updatedAt: new Date().toISOString(),
+    };
+    const exists = currentJadwal.some((j) => j.idJadwal === item.idJadwal);
+    const optimisticList = exists
+      ? currentJadwal.map((j) => (j.idJadwal === item.idJadwal ? item : j))
+      : [item, ...currentJadwal];
+    runOptimisticWrite(
+      (prev) => ({ ...prev, jadwalList: optimisticList }),
+      async () => {
+        await saveJadwalHalaqoh(item, currentJadwal);
+      },
+      'Gagal menyimpan jadwal halaqoh.',
     );
-    setPortalData((prev) => (prev ? { ...prev, jadwalList: nextList } : prev));
-    if (syncedToServer) {
-      await handleRefresh();
-    }
   };
 
   const handleDeleteJadwal = async (idJadwal: string) => {
-    const { syncedToServer, nextList } = await deleteJadwalHalaqoh(
-      idJadwal,
-      portalData.jadwalList,
+    const currentJadwal = portalData.jadwalList;
+    runOptimisticWrite(
+      (prev) => ({
+        ...prev,
+        jadwalList: prev.jadwalList.filter((j) => j.idJadwal !== idJadwal),
+      }),
+      async () => {
+        await deleteJadwalHalaqoh(idJadwal, currentJadwal);
+      },
+      'Gagal menghapus jadwal halaqoh.',
     );
-    setPortalData((prev) => (prev ? { ...prev, jadwalList: nextList } : prev));
-    if (syncedToServer) {
-      await handleRefresh();
-    }
   };
 
   const handleResetJadwal = async () => {
-    const { syncedToServer, nextList } = await resetDefaultJadwalKbm();
-    setPortalData((prev) => (prev ? { ...prev, jadwalList: nextList } : prev));
-    if (syncedToServer) {
-      await handleRefresh();
-    }
+    runOptimisticWrite(
+      (prev) => prev,
+      async () => {
+        const { nextList } = await resetDefaultJadwalKbm();
+        commitMutation((prev) => ({ ...prev, jadwalList: nextList }));
+      },
+      'Gagal mereset jadwal standar.',
+    );
   };
 
   const handleSaveRaportMeta = async (meta: RaportMeta) => {
-    const { syncedToServer, nextList } = await saveRaportMeta(meta, portalData.raportList);
-    setPortalData((prev) => (prev ? { ...prev, raportList: nextList } : prev));
-    if (syncedToServer) {
-      await handleRefresh();
-    }
+    const currentRaport = portalData.raportList;
+    runOptimisticWrite(
+      (prev) => {
+        const exists = prev.raportList.some((r) => r.idSantri === meta.idSantri);
+        return {
+          ...prev,
+          raportList: exists
+            ? prev.raportList.map((r) => (r.idSantri === meta.idSantri ? meta : r))
+            : [...prev.raportList, meta],
+        };
+      },
+      async () => {
+        await saveRaportMeta(meta, currentRaport);
+      },
+      'Gagal menyimpan konfigurasi rapor.',
+    );
   };
 
   const handleSaveSignatures = async (signatures: LembagaSignatures) => {
-    const { syncedToServer, nextSignatures } = await saveSignatures(signatures);
-    setPortalData((prev) => (prev ? { ...prev, signatures: nextSignatures } : prev));
-    if (syncedToServer) {
-      await handleRefresh();
-    }
+    runOptimisticWrite(
+      (prev) => ({ ...prev, signatures: { ...signatures, updatedAt: new Date().toISOString() } }),
+      async () => {
+        await saveSignatures(signatures);
+      },
+      'Gagal menyimpan tanda tangan digital.',
+    );
   };
 
   const safeActiveMenu = navItems.some((n) => n.id === activeMenu)
